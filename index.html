@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Jeu Timer Mobile Offline</title>
+  <style>
+    :root {
+      --bg: #000;
+      --fg: #f33;
+      --fg-dim: #c22;
+      --border: #f33;
+    }
+    * { box-sizing: border-box; }
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      color: var(--fg);
+      background-color: var(--bg);
+      margin: 0;
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      overflow: hidden;
+      /* Fond noir avec points d'interrogation en motif répété (SVG inline) */
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48'%3E%3Crect width='100%25' height='100%25' fill='black'/%3E%3Ctext x='6' y='36' font-size='36' fill='rgba(255,255,255,0.07)'%3E?%3C/text%3E%3C/svg%3E");
+    }
+    .app {
+      width: min(680px, 96vw);
+      background: rgba(0,0,0,0.6);
+      border: 2px solid var(--border);
+      border-radius: 16px;
+      padding: 20px 16px;
+      box-shadow: 0 0 40px rgba(255,0,0,0.25);
+      backdrop-filter: blur(2px);
+      text-align: center;
+    }
+    .title { font-size: 18px; color: var(--fg-dim); margin-bottom: 6px; }
+    .indicator { font-weight: 700; margin-bottom: 8px; }
+    .message { font-size: 20px; font-weight: 700; min-height: 1.4em; margin: 6px 0 10px; }
+    .timer { font-size: clamp(40px, 12vw, 72px); letter-spacing: 2px; margin: 10px 0 14px; transition: transform 0.1s linear; }
+    .controls { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; justify-content: center; width: min(520px, 100%); margin: 0 auto; }
+    input[type="password"] {
+      font-size: 18px; padding: 10px 12px; border-radius: 10px; width: 100%;
+      border: 2px solid var(--border); background: #000; color: var(--fg);
+      outline: none; text-align: center;
+    }
+    button { font-size: 18px; padding: 10px 14px; border-radius: 10px; border: 2px solid var(--border); background: #000; color: var(--fg); cursor: pointer; }
+    button:active { transform: translateY(1px); }
+    .total { font-weight: 700; margin-top: 10px; min-height: 1.4em; }
+    .boom { font-size: clamp(40px, 12vw, 72px); color: var(--fg); margin-top: 12px; }
+
+    /* Animations */
+    @keyframes flashRed { 0% { background-color: #300; } 50% { background-color: #000; } 100% { background-color: #300; } }
+    .flash-red { animation: flashRed 240ms 2; }
+    @keyframes shake { 0%,100%{ transform: translate(0,0);} 20%{ transform: translate(-6px,0);} 40%{ transform: translate(6px,0);} 60%{ transform: translate(-6px,0);} 80%{ transform: translate(6px,0);} }
+    .shake { animation: shake 420ms; }
+    .flame, .confetti { position: fixed; pointer-events: none; }
+    @keyframes rise { from { transform: translateY(0) scale(1); opacity: 1;} to { transform: translateY(-220px) scale(.6); opacity: 0;} }
+    @keyframes fall { from { transform: translateY(-60px) rotate(0deg); opacity: 1;} to { transform: translateY(520px) rotate(360deg); opacity: 0;} }
+    .flame { animation: rise 2s linear forwards; font-size: 30px; }
+    .confetti { animation: fall 2.6s linear forwards; font-size: 22px; }
+  </style>
+</head>
+<body>
+  <div class="app" id="app">
+    <div class="title">Défi minuteur</div>
+    <div class="indicator" id="passwordIndicator"></div>
+    <div class="message" id="message"></div>
+    <div class="timer" id="timer">15:00</div>
+    <div class="controls">
+      <input id="password" type="password" inputmode="text" autocomplete="off" placeholder="Entrez le mot de passe" />
+      <button id="enterBtn" aria-label="Valider">Entrer</button>
+    </div>
+    <div class="total" id="totalTime"></div>
+    <div class="boom" id="boom"></div>
+  </div>
+
+  <script>
+    // ------------------ Son sans fichiers (Web Audio API) ------------------
+    let audioCtx = null;
+    function ensureAudio() {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+    }
+    function beep(freq = 880, duration = 0.12, type = 'sine', gain = 0.03) {
+      if (!audioCtx) return; // non déverrouillé
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = type; o.frequency.value = freq;
+      g.gain.value = gain;
+      o.connect(g); g.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      o.start(now);
+      o.stop(now + duration);
+    }
+    function noise(duration = 0.6, gainLevel = 0.06) { // explosion
+      if (!audioCtx) return;
+      const bufferSize = audioCtx.sampleRate * duration;
+      const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+      const noiseSrc = audioCtx.createBufferSource(); noiseSrc.buffer = buffer;
+      const g = audioCtx.createGain(); g.gain.value = gainLevel;
+      noiseSrc.connect(g); g.connect(audioCtx.destination);
+      noiseSrc.start();
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + duration);
+    }
+
+    // ------------------ Logique du jeu ------------------
+    const initialCount = 15 * 60; // 15 minutes en secondes
+    let count = initialCount;
+    let timer = null;
+    let gameOver = false;
+    let startTime = Date.now();
+    const passwords = ["défense","gardiennage","police","pompier","prison"];
+    const clues = [
+      "Auditorium",
+      "Boîte à livres",
+      "Local 329",
+      "Salle de technique d'esquive",
+      "Félicitations !!"
+    ];
+    let idx = 0;
+
+    const elTimer = document.getElementById('timer');
+    const elMsg = document.getElementById('message');
+    const elIndicator = document.getElementById('passwordIndicator');
+    const elTotal = document.getElementById('totalTime');
+    const elBoom = document.getElementById('boom');
+    const elInput = document.getElementById('password');
+    const elBtn = document.getElementById('enterBtn');
+    const app = document.getElementById('app');
+
+    function fmt(s) {
+      const m = Math.floor(s / 60);
+      const sec = s - m * 60;
+      return `${m}:${sec < 10 ? '0' : ''}${sec}`;
+    }
+    function updateIndicator() {
+      if (!gameOver) elIndicator.textContent = `Mot de passe ${idx + 1} sur ${passwords.length}`;
+    }
+    function render() { elTimer.textContent = fmt(count); }
+
+    function startTimer() {
+      clearInterval(timer);
+      timer = setInterval(() => {
+        if (gameOver) { clearInterval(timer); return; }
+        count--; if (count <= 0) { count = 0; render(); triggerExplosion(); return; }
+        // bip accéléré sous 60 s
+        if (count <= 60) beep(900, 0.08, 'square', 0.025);
+        // petit effet "pulse" sous 2 min
+        if (count <= 120) elTimer.style.transform = `scale(${1 + 0.04 * Math.sin(Date.now()/60)})`;
+        render();
+      }, 1000);
+    }
+
+    function accelerateTo(target, step = 5, delay = 40) {
+      // Fait défiler l'affichage jusqu'à target (utilisé pour +/- en accéléré)
+      return new Promise(resolve => {
+        const h = setInterval(() => {
+          if ((step > 0 && count >= target) || (step < 0 && count <= target)) {
+            count = target; render(); clearInterval(h); resolve();
+          } else {
+            count += step; render();
+          }
+        }, delay);
+      });
+    }
+
+    function goodAnswer() {
+      // Message + confettis + remonte à 15:00
+      elMsg.textContent = `Prochain lieu où se rendre : ${clues[idx]}`;
+      spawnConfetti(40);
+      // Animation de remontée du temps
+      const target = initialCount;
+      const step = 3; // +3 sec par tick
+      const delay = 25;
+      const h = setInterval(() => {
+        if (count >= target) { count = target; render(); clearInterval(h); }
+        else { count = Math.min(target, count + step); render(); }
+      }, delay);
+
+      idx++;
+      if (idx >= passwords.length) {
+        // Fin du jeu
+        clearInterval(timer);
+        gameOver = true;
+        elIndicator.textContent = '';
+        elTimer.textContent = '🎉 Terminé !';
+        spawnConfetti(80);
+        const totalSeconds = Math.floor((Date.now() - startTime) / 1000);
+        elTotal.textContent = `Temps total : ${Math.floor(totalSeconds/60)} min ${totalSeconds%60} sec`;
+        return;
+      }
+      updateIndicator();
+    }
+
+    function badAnswer() {
+      // Effets: flash, shake, flammes, vibration, bip
+      app.classList.add('shake'); document.body.classList.add('flash-red');
+      setTimeout(() => { app.classList.remove('shake'); document.body.classList.remove('flash-red'); }, 500);
+      if (navigator.vibrate) navigator.vibrate([200, 80, 200]);
+      beep(440, 0.12, 'square', 0.05);
+      spawnFlame(6);
+      // -5 minutes (300 s) en accéléré
+      const target = Math.max(count - 300, 0);
+      const h = setInterval(() => {
+        if (count <= target) { clearInterval(h); if (count === 0) triggerExplosion(); return; }
+        count = Math.max(target, count - 7); render();
+      }, 30);
+    }
+
+    function triggerExplosion() {
+      if (gameOver) return;
+      gameOver = true; clearInterval(timer);
+      elInput.disabled = true; elBtn.disabled = true;
+      elTimer.textContent = '0:00';
+      elBoom.textContent = '💥 BOOM !!!';
+      // bruit d'explosion (bruit + descente de pitch)
+      ensureAudio(); noise(0.9, 0.08); setTimeout(() => beep(120, 0.25, 'sawtooth', 0.06), 40);
+      spawnFlame(60);
+    }
+
+    function spawnFlame(n = 8) {
+      for (let i = 0; i < n; i++) {
+        const d = document.createElement('div');
+        d.className = 'flame'; d.textContent = '🔥';
+        d.style.left = Math.random() * window.innerWidth + 'px';
+        d.style.bottom = '-20px';
+        d.style.fontSize = (22 + Math.random() * 36) + 'px';
+        document.body.appendChild(d);
+        setTimeout(() => d.remove(), 2000);
+      }
+    }
+    function spawnConfetti(n = 30) {
+      for (let i = 0; i < n; i++) {
+        const d = document.createElement('div');
+        d.className = 'confetti'; d.textContent = '🎉';
+        d.style.left = Math.random() * window.innerWidth + 'px';
+        d.style.top = '-40px';
+        d.style.fontSize = (16 + Math.random() * 20) + 'px';
+        document.body.appendChild(d);
+        setTimeout(() => d.remove(), 2600);
+      }
+    }
+
+    function handleSubmit() {
+      if (gameOver) return;
+      ensureAudio(); // déverrouille l'audio à la première interaction
+      const val = (elInput.value || '').trim().toLowerCase();
+      elInput.value = '';
+      if (!val) return;
+      if (val === passwords[idx].toLowerCase()) {
+        goodAnswer();
+      } else {
+        badAnswer();
+      }
+      elInput.focus();
+    }
+
+    // Init
+    render(); updateIndicator(); startTime = Date.now(); startTimer();
+    // Events
+    elBtn.addEventListener('click', handleSubmit);
+    elInput.addEventListener('keyup', (e) => { if (e.key === 'Enter') handleSubmit(); });
+    // Sur premier tap/clic n'importe où: préparer l'audio (utile iOS)
+    window.addEventListener('pointerdown', ensureAudio, { once: true });
+  </script>
+</body>
+</html>
